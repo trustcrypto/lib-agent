@@ -3,11 +3,11 @@ from setuptools import setup
 
 setup(
     name='lib-agent',
-    version='1.0.9',
+    version='1.0.10',
     description='Using OnlyKey as hardware SSH and GPG agent',
     author='CryptoTrust',
     author_email='admin@crp.to',
-    url='https://github.com/onlykey/lib-agent',
+    url='https://github.com/trustcrypto/lib-agent',
     packages=[
         'libagent',
         'libagent.age',
