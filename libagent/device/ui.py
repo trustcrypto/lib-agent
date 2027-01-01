@@ -74,6 +74,49 @@ class UI:
         """Called by TrezorClient when device interaction is required."""
         # XXX: show notification to the user?
 
+    def show_message(self, title, text):
+        """Show text to the user while they act on the device.
+
+        For an agent that runs in the background (GnuPG starts it that way),
+        where nothing printed to stderr is seen. The text goes to the terminal
+        GnuPG named (its ttyname option) if there is one, otherwise to a
+        pinentry message window. Returns a function that takes the message
+        down again; showing it never raises.
+        """
+        try:
+            options = list(self.options_getter())
+        except Exception as e:  # pylint: disable=broad-except
+            log.warning('no pinentry options: %s', e)
+            options = []
+        ttyname = _option(options, b'ttyname')
+        if ttyname and ttyname.startswith('/dev/'):
+            try:
+                with open(ttyname, 'w', encoding='utf-8', errors='replace') as tty:
+                    tty.write('\r\n' + text + '\r\n')
+                return _nothing
+            except OSError as e:
+                log.warning('cannot write to %s: %s', ttyname, e)
+        try:
+            return show_notice(title=title, description=text,
+                               binary=self.pin_entry_binary, options=options)
+        except (OSError, UnexpectedError, UnicodeError) as e:
+            log.warning('cannot show a message with %s: %s', self.pin_entry_binary, e)
+            return _nothing
+
+
+def _nothing():
+    """Take down a message that needs no taking down."""
+
+
+def _option(options, name):
+    """Value of a pinentry option such as ttyname, or None."""
+    for opt in options:
+        if isinstance(opt, str):
+            opt = opt.encode('utf-8', 'replace')
+        if opt.startswith(name + b'='):
+            return opt[len(name) + 1:].decode('utf-8', 'replace').strip()
+    return None
+
 
 def create_default_options_getter():
     """Return current TTY and DISPLAY settings for GnuPG pinentry."""
@@ -117,6 +160,51 @@ def expect(p, prefixes, confidential=False):
         if resp.startswith(prefix):
             return resp[len(prefix):]
     raise UnexpectedError(resp)
+
+
+def show_notice(title, description, binary, options):
+    """Open a pinentry message window and return without waiting for it.
+
+    Returns a function that closes the window.
+    """
+    args = [binary]
+    p = subprocess.Popen(args=args,  # pylint: disable=consider-using-with
+                         stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE,
+                         env=os.environ)
+    p.args = args
+
+    def close():
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        for stream in (p.stdin, p.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    try:
+        expect(p, [b'OK'])
+        write(p, b'SETTITLE ' + util.assuan_serialize(title.encode('ascii', 'replace')) + b'\n')
+        expect(p, [b'OK'])
+        description = util.assuan_serialize(description.encode('ascii', 'replace'))
+        write(p, b'SETDESC ' + description + b'\n')
+        expect(p, [b'OK'])
+        for opt in options:
+            if isinstance(opt, str):
+                opt = opt.encode('utf-8', 'replace')
+            write(p, b'OPTION ' + opt + b'\n')
+            expect(p, [b'OK', b'ERR'])
+        # MESSAGE answers only when the user closes the window: not waited for.
+        write(p, b'MESSAGE\n')
+    except (OSError, UnexpectedError):
+        close()
+        raise
+    return close
 
 
 def interact(title, description, prompt, binary, options):

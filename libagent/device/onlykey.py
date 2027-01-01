@@ -3,6 +3,7 @@
 """OnlyKey-related code (see https://www.onlykey.io/)."""
 
 import codecs
+import functools
 import hashlib
 import logging
 import os
@@ -22,6 +23,17 @@ from . import interface
 
 
 log = logging.getLogger(__name__)
+
+
+def _takes_notice_down(method):
+    """Close the on-screen confirmation notice when the operation ends, however it ends."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._close_notice()  # pylint: disable=protected-access
+    return wrapper
 
 
 class OnlyKey(interface.Device):
@@ -120,11 +132,36 @@ class OnlyKey(interface.Device):
         return version[-1:] in ('p', 'n')
 
     def _challenge(self, raw_message, identity):
-        """Print the 3-digit code the device wants in challenge-code mode."""
+        """Show the 3-digit code the device wants in challenge-code mode.
+
+        Printed to stderr. An agent GnuPG started in the background has no
+        visible stderr, so there it is also shown through the UI (the terminal
+        GnuPG is running in, or a pinentry window) until the operation ends.
+        ONLYKEY_AGENT_NOTICE=0 turns that off.
+        """
         b1, b2, b3 = self._defs.challenge_code(raw_message, duo=self._is_duo())
-        print('Confirm on OnlyKey to authorize ' + identity.to_string() +
-              ': press any button, or enter {} {} {} if derivedkeymode/storedkeymode is 0'
-              .format(b1, b2, b3), file=sys.stderr, flush=True)
+        text = ('Confirm on OnlyKey to authorize ' + identity.to_string() +
+                ': press any button, or enter {} {} {} if derivedkeymode/storedkeymode is 0'
+                .format(b1, b2, b3))
+        print(text, file=sys.stderr, flush=True)
+        ui = getattr(self, 'ui', None)
+        try:
+            seen = sys.stderr.isatty()
+        except (AttributeError, ValueError):
+            seen = False
+        if ui is None or seen or os.environ.get('ONLYKEY_AGENT_NOTICE') == '0':
+            return
+        self._close_notice()
+        self._notice = ui.show_message('OnlyKey', text)
+
+    def _close_notice(self):
+        """Take down the confirmation notice, if one is showing."""
+        close, self._notice = getattr(self, '_notice', None), None
+        if close is not None:
+            try:
+                close()
+            except Exception as e:  # pylint: disable=broad-except
+                log.warning('closing the notice: %s', e)
 
     def _raise_if_error(self, result):
         """Raise DeviceError when a raw report is an Error/ERROR string from the device."""
@@ -406,6 +443,7 @@ class OnlyKey(interface.Device):
             log.info('pubkey len = %s', len(ok_pubkey))
             return ok_pubkey
 
+    @_takes_notice_down
     def sign(self, identity, blob):
         """Sign given blob and return the signature (as bytes)."""
         curve_name = identity.get_curve_name(ecdh=False)
@@ -523,6 +561,7 @@ class OnlyKey(interface.Device):
             return bytes(result)
         raise interface.Error('failed to sign challenge')
 
+    @_takes_notice_down
     def ecdh_with_pubkey(self, identity, pubkey):
         """Get shared session key using Elliptic Curve Diffie-Hellman & self public key."""
         self_pubkey = self.pubkey(ecdh=False, identity=identity)
